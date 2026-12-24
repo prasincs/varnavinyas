@@ -6,6 +6,70 @@ use varnavinyas_shabda::has_supported_analysis;
 use crate::diagnostic::Diagnostic;
 use crate::tokenizer::AnalyzedToken;
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SegInfo<'a> {
+    pub(super) text: &'a str,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) is_deva: bool,
+    pub(super) is_num: bool,
+    pub(super) gap_ws_after: bool,
+    pub(super) gap_nl_after: bool,
+}
+
+pub(super) fn build_segments<'a>(text: &'a str, tokens: &'a [AnalyzedToken]) -> Vec<SegInfo<'a>> {
+    let mut segments = Vec::with_capacity(tokens.len());
+    for (idx, token) in tokens.iter().enumerate() {
+        let seg_text = token.source_text(text);
+        let (gap_ws_after, gap_nl_after) = if let Some(next) = tokens.get(idx + 1) {
+            let gap = &text[token.end..next.start];
+            if gap == " " {
+                (true, false)
+            } else {
+                (
+                    !gap.is_empty() && gap.chars().all(char::is_whitespace),
+                    gap.as_bytes().contains(&b'\n'),
+                )
+            }
+        } else {
+            (false, false)
+        };
+        let (is_deva, is_num) = classify_segment(seg_text);
+        segments.push(SegInfo {
+            text: seg_text,
+            start: token.start,
+            end: token.end,
+            is_deva,
+            is_num,
+            gap_ws_after,
+            gap_nl_after,
+        });
+    }
+    segments
+}
+
+#[inline]
+fn classify_segment(s: &str) -> (bool, bool) {
+    if s.is_empty() {
+        return (false, false);
+    }
+    let mut all_num = true;
+    for c in s.chars() {
+        if !('\u{0900}'..='\u{097F}').contains(&c)
+            || matches!(
+                c,
+                '।' | ',' | '.' | '!' | '?' | ';' | ':' | '“' | '”' | '‘' | '’'
+            )
+        {
+            return (false, false);
+        }
+        if all_num && !c.is_numeric() {
+            all_num = false;
+        }
+    }
+    (true, all_num)
+}
+
 pub(super) const VIBHAKTI_TOKENS: &[&str] = &["ले", "लाई", "को", "बाट", "देखि", "मा", "का", "की"];
 pub(super) const PRATYAYA_TOKENS: &[&str] = &["ज्यू"];
 pub(super) const NAMAYOGI_TOKENS: &[&str] = &[
@@ -68,24 +132,6 @@ pub(super) const MULTIWORD_SAMASA_FINAL_TOKENS: &[&str] =
 pub(super) const HYPHENATED_MULTIWORD_TAILS: &[(&str, &str, &str)] =
     &[("प्रज्ञा", "प्रतिष्ठान", "प्रज्ञा-प्रतिष्ठान")];
 
-pub(super) fn token_segments<'a>(
-    text: &'a str,
-    tokens: &'a [AnalyzedToken],
-) -> impl Iterator<Item = (&'a str, usize, usize)> + 'a {
-    tokens
-        .iter()
-        .map(move |token| (token.source_text(text), token.start, token.end))
-}
-
-pub(super) fn has_whitespace_gap(
-    text: &str,
-    left: (&str, usize, usize),
-    right: (&str, usize, usize),
-) -> bool {
-    let gap = &text[left.2..right.1];
-    !gap.is_empty() && gap.chars().all(char::is_whitespace)
-}
-
 pub(super) fn has_outer_case_marker(word: &str) -> bool {
     // A noun headword such as काका or सीमा must not become case-bearing
     // merely because its final letters also spell a possible case marker.
@@ -143,31 +189,45 @@ pub(super) fn split_exact_reduplication(token: &str) -> Option<(&str, &str)> {
 }
 
 pub(super) fn segment_multiword_samasa(token: &str, max_parts: usize) -> Option<Vec<String>> {
-    fn recurse(token: &str, start: usize, max_parts: usize, out: &mut Vec<String>) -> bool {
+    const MAX_SAMASA_CHARS: usize = 64;
+    if !MULTIWORD_SAMASA_FINAL_TOKENS
+        .iter()
+        .any(|tail| token.ends_with(tail) && token.len() > tail.len())
+    {
+        return None;
+    }
+    if token.chars().count() > MAX_SAMASA_CHARS {
+        return None;
+    }
+
+    let boundaries: Vec<usize> = token.char_indices().map(|(idx, _)| idx).collect();
+    let mut failed = vec![false; boundaries.len() * max_parts];
+
+    fn recurse(
+        token: &str,
+        boundaries: &[usize],
+        start_pos: usize,
+        max_parts: usize,
+        out: &mut Vec<String>,
+        failed: &mut [bool],
+    ) -> bool {
         if out.len() >= max_parts {
             return false;
         }
-        if start == token.len() {
-            return out.len() >= 3
-                && out
-                    .last()
-                    .is_some_and(|tail| MULTIWORD_SAMASA_FINAL_TOKENS.contains(&tail.as_str()));
+        let fail_idx = start_pos * max_parts + out.len();
+        if failed[fail_idx] {
+            return false;
         }
+        let start = boundaries[start_pos];
+        let lex = kosha();
 
-        let mut split_points: Vec<usize> = token
-            .char_indices()
-            .map(|(idx, _)| idx)
-            .filter(|&idx| idx > start)
-            .collect();
-        split_points.reverse();
-
-        for idx in split_points {
+        for pos in ((start_pos + 1)..boundaries.len()).rev() {
+            let idx = boundaries[pos];
             let part = &token[start..idx];
-            if part.chars().count() < 2
+            let part_chars = pos - start_pos;
+            if !(2..=24).contains(&part_chars)
                 || varnavinyas_akshar::split_aksharas(part).len() < 2
-                || kosha()
-                    .lookup(part)
-                    .is_some_and(|e| e.pos.starts_with("उपसर्ग"))
+                || lex.lookup(part).is_some_and(|e| e.pos.starts_with("उपसर्ग"))
             {
                 continue;
             }
@@ -176,20 +236,19 @@ pub(super) fn segment_multiword_samasa(token: &str, max_parts: usize) -> Option<
             }
 
             out.push(part.to_string());
-            if recurse(token, idx, max_parts, out) {
+            if recurse(token, boundaries, pos, max_parts, out, failed) {
                 return true;
             }
             out.pop();
         }
 
         let tail = &token[start..];
-        if tail.chars().count() >= 2
-            && varnavinyas_akshar::split_aksharas(tail).len() >= 2
-            && !kosha()
-                .lookup(tail)
-                .is_some_and(|e| e.pos.starts_with("उपसर्ग"))
-            && (candidate_is_supported(tail) || candidate_is_name_like(tail))
+        let tail_chars = boundaries.len() - start_pos;
+        if tail_chars >= 2
             && MULTIWORD_SAMASA_FINAL_TOKENS.contains(&tail)
+            && varnavinyas_akshar::split_aksharas(tail).len() >= 2
+            && !lex.lookup(tail).is_some_and(|e| e.pos.starts_with("उपसर्ग"))
+            && (candidate_is_supported(tail) || candidate_is_name_like(tail))
         {
             out.push(tail.to_string());
             if out.len() >= 3 {
@@ -198,11 +257,12 @@ pub(super) fn segment_multiword_samasa(token: &str, max_parts: usize) -> Option<
             out.pop();
         }
 
+        failed[fail_idx] = true;
         false
     }
 
     let mut parts = Vec::new();
-    if recurse(token, 0, max_parts, &mut parts) {
+    if recurse(token, &boundaries, 0, max_parts, &mut parts, &mut failed) {
         Some(parts)
     } else {
         None
@@ -236,7 +296,7 @@ pub(super) fn normalize_joined_word(word: &str) -> Option<String> {
     }
 
     let lex = kosha();
-    if lex.contains(word) || lex.lookup(word).is_some() || has_supported_analysis(word) {
+    if lex.lookup(word).is_some() || lex.contains(word) || has_supported_analysis(word) {
         return Some(word.to_string());
     }
 
@@ -257,8 +317,8 @@ pub(super) fn normalize_namayogi_variant(word: &str) -> Option<String> {
             continue;
         }
 
-        if lex.contains(&candidate)
-            || lex.lookup(&candidate).is_some()
+        if lex.lookup(&candidate).is_some()
+            || lex.contains(&candidate)
             || has_supported_analysis(&candidate)
         {
             return Some(candidate);
@@ -270,7 +330,7 @@ pub(super) fn normalize_namayogi_variant(word: &str) -> Option<String> {
 
 pub(super) fn candidate_is_supported(candidate: &str) -> bool {
     let lex = kosha();
-    lex.contains(candidate) || lex.lookup(candidate).is_some() || has_supported_analysis(candidate)
+    lex.lookup(candidate).is_some() || lex.contains(candidate) || has_supported_analysis(candidate)
 }
 
 pub(super) fn candidate_is_authoritative_headword(candidate: &str) -> bool {
@@ -354,12 +414,12 @@ pub(super) fn has_known_infinitive_candidate(stem: &str, lex: &varnavinyas_kosha
 
     candidates
         .into_iter()
-        .any(|candidate| lex.contains(&candidate) || lex.lookup(&candidate).is_some())
+        .any(|candidate| lex.lookup(&candidate).is_some() || lex.contains(&candidate))
 }
 
 pub(super) fn left_supports_pratyaya_join(left: &str) -> bool {
     let lex = kosha();
-    lex.contains(left) || lex.lookup(left).is_some()
+    lex.lookup(left).is_some() || lex.contains(left)
 }
 
 pub(super) fn starts_with_namayogi(form: &str) -> bool {
